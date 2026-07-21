@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# Local Claude settings
+.claude/
+
+# Image tar is shipped as a GitHub Release asset (exceeds GitHub's 100MB
+# in-repo file limit). Build locally with ./build.sh.
+*.tar

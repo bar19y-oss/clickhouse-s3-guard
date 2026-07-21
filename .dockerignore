@@ -1,0 +1,10 @@
+.venv/
+tests/
+**/__pycache__/
+*.pyc
+*.tar
+helm/
+README.md
+build.sh
+.dockerignore
+.git/

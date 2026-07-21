@@ -1,0 +1,125 @@
+# Default values for clickhouse-s3-guard.
+# One release guards ONE ClickHouse cluster. Deploy again per cluster.
+
+image:
+  # After `docker load`, retag/push to your Artifactory and set it here.
+  repository: clickhouse-s3-guard
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+# Name of an image pull secret in this namespace (created separately), if your
+# Artifactory needs authentication. Leave empty for anonymous pulls.
+imagePullSecrets: []
+# - name: artifactory-pull
+
+replicaCount: 1   # keep at 1 - the guard holds state in memory, no HA needed
+
+nameOverride: ""
+fullnameOverride: ""
+
+# ---------------------------------------------------------------------------
+# Secrets: Thanos API key and ClickHouse admin password.
+# By default the chart creates a Secret from the values below. For GitOps,
+# prefer existingSecret and manage the Secret out-of-band (e.g. sealed-secrets).
+# ---------------------------------------------------------------------------
+secret:
+  # If set, the chart does NOT create a Secret; it references this one.
+  # It must contain keys: THANOS_API_KEY and CLICKHOUSE_PASSWORD.
+  existingSecret: ""
+  thanosApiKey: ""          # used only when existingSecret is empty
+  clickhousePassword: ""    # used only when existingSecret is empty
+
+# ---------------------------------------------------------------------------
+# Application configuration (rendered verbatim into the ConfigMap as
+# config.yaml). Secrets are injected from the Secret as env vars, not here.
+# ---------------------------------------------------------------------------
+config:
+  thanos:
+    url: "https://thanos-querier.monitoring.svc:9091"
+    auth_header: "Authorization"
+    auth_scheme: "Bearer"          # "" for a bare API-key header value
+    timeout_seconds: 10
+    tls:
+      ca_file: ""                  # path to a mounted CA bundle, if needed
+      insecure_skip_verify: false
+    # The Ceph account whose quota is watched. Substituted into the default
+    # PromQL below. Override query_used/query_max for non-standard exporters.
+    account: "my-ceph-account"
+    query_used: ""                 # e.g. 'ceph_accounts_actual_used_quota{account="x"}'
+    query_max: ""                  # e.g. 'ceph_account_max_quota{account="x"}'
+
+  clickhouse:
+    host: "clickhouse-mycluster.myns.svc"   # cluster service (guard = admin user)
+    port: 8123
+    protocol: "http"               # or https
+    username: "admin"              # must have CREATE SETTINGS PROFILE + SYSTEM grants
+    cluster_name: "my_cluster"     # the cluster name in system.clusters / ON CLUSTER
+    execution_strategy: "on_cluster"   # on_cluster | per_node | single_node
+    locked_users:                  # users made read-only on lock (never the guard user)
+      - default
+    profile_name: "s3guard_readonly"
+    tls:
+      ca_file: ""
+      insecure_skip_verify: false
+    actions:
+      stop_merges: true
+      stop_ttl_merges: true
+      stop_moves: true             # also stops TTL moves
+      make_users_readonly: true
+      kill_insert_queries: false   # KILL running inserts from locked users on lock
+
+  guard:
+    threshold_pct: 90              # lock at/above this Ceph usage percent
+    unlock_threshold_pct: 90       # unlock below this (set lower for hysteresis)
+    check_interval_seconds: 60
+    checks_to_lock: 2              # consecutive breaches before locking
+    checks_to_unlock: 3            # consecutive clears before unlocking
+    failure_checks_before_alert: 3 # consecutive Thanos/CH errors before alert metric
+    dry_run: false                 # true = log intended actions, change nothing
+
+  metrics:
+    port: 8080
+
+  log:
+    level: "INFO"                  # DEBUG | INFO | WARNING | ERROR
+    format: "json"                 # json | text
+
+# ---------------------------------------------------------------------------
+# Kubernetes plumbing
+# ---------------------------------------------------------------------------
+service:
+  type: ClusterIP
+  port: 8080
+
+# Optional: Prometheus Operator ServiceMonitor for scraping /metrics.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+# OpenShift restricted-v2 friendly: no fixed UID (SCC assigns one), non-root,
+# all caps dropped, read-only root FS (the app writes nothing).
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}

@@ -1,0 +1,23 @@
+<clickhouse>
+    <users>
+        <!-- XML-defined app user, mirrors operator-managed 'default' user -->
+        <default>
+            <password></password>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+        </default>
+        <!-- XML-defined admin user used by the guard and by ops -->
+        <admin>
+            <password>adminpass</password>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <access_management>1</access_management>
+        </admin>
+    </users>
+</clickhouse>
