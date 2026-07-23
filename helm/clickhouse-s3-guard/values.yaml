@@ -4,7 +4,7 @@
 image:
   # After `docker load`, retag/push to your Artifactory and set it here.
   repository: clickhouse-s3-guard
-  tag: "1.0.0"
+  tag: "1.1.0"
   pullPolicy: IfNotPresent
 
 # Name of an image pull secret in this namespace (created separately), if your
@@ -55,9 +55,9 @@ config:
     username: "admin"              # must have CREATE SETTINGS PROFILE + SYSTEM grants
     cluster_name: "my_cluster"     # the cluster name in system.clusters / ON CLUSTER
     execution_strategy: "on_cluster"   # on_cluster | per_node | single_node
-    locked_users:                  # users made read-only on lock (never the guard user)
-      - default
-    profile_name: "s3guard_readonly"
+    locked_users:                  # users whose INSERTs are blocked on lock; they
+      - default                    # keep SELECT and all delete paths (never the guard user)
+    quota_name: "s3guard_block_inserts"
     tls:
       ca_file: ""
       insecure_skip_verify: false
@@ -65,7 +65,7 @@ config:
       stop_merges: true
       stop_ttl_merges: true
       stop_moves: true             # also stops TTL moves
-      make_users_readonly: true
+      block_inserts: true          # quota-based: blocks INSERT only, deletes/reads stay open
       kill_insert_queries: false   # KILL running inserts from locked users on lock
 
   guard:

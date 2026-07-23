@@ -70,7 +70,7 @@ class ClickHouseActions:
     stop_merges: bool = True
     stop_ttl_merges: bool = True
     stop_moves: bool = True
-    make_users_readonly: bool = True
+    block_inserts: bool = True
     kill_insert_queries: bool = False
 
 
@@ -84,7 +84,7 @@ class ClickHouseConfig:
     cluster_name: str = ""
     execution_strategy: str = "on_cluster"
     locked_users: list = field(default_factory=lambda: ["default"])
-    profile_name: str = "s3guard_readonly"
+    quota_name: str = "s3guard_block_inserts"
     actions: ClickHouseActions = field(default_factory=ClickHouseActions)
     tls: TLSConfig = field(default_factory=TLSConfig)
     timeout_seconds: float = 30.0
@@ -176,9 +176,9 @@ def validate(cfg: Config) -> None:
         )
     if cfg.clickhouse.cluster_name:
         _validate_identifier(cfg.clickhouse.cluster_name, "clickhouse.cluster_name")
-    _validate_identifier(cfg.clickhouse.profile_name, "clickhouse.profile_name")
-    if cfg.clickhouse.actions.make_users_readonly and not cfg.clickhouse.locked_users:
-        raise ConfigError("clickhouse.locked_users must not be empty when make_users_readonly is on")
+    _validate_identifier(cfg.clickhouse.quota_name, "clickhouse.quota_name")
+    if cfg.clickhouse.actions.block_inserts and not cfg.clickhouse.locked_users:
+        raise ConfigError("clickhouse.locked_users must not be empty when block_inserts is on")
     for user in cfg.clickhouse.locked_users:
         _validate_identifier(user, "clickhouse.locked_users entry")
     if cfg.clickhouse.username in cfg.clickhouse.locked_users:

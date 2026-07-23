@@ -2,11 +2,12 @@ apiVersion: v2
 name: clickhouse-s3-guard
 description: >-
   Watches Ceph (S3) usage via Thanos and puts a ClickHouse cluster into a safe
-  read-only state (stop merges/moves/TTL, lock app users) before the object
-  store fills up and corrupts data. Unlocks automatically when space is freed.
+  state (stop merges/moves/TTL, block app-user inserts while keeping reads and
+  deletes open) before the object store fills up and corrupts data. Unlocks
+  automatically when space is freed.
 type: application
-version: 1.0.0
-appVersion: "1.0.0"
+version: 1.1.0
+appVersion: "1.1.0"
 keywords:
   - clickhouse
   - ceph

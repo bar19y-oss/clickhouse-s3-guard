@@ -3,13 +3,15 @@
 A watchdog that prevents ClickHouse data corruption caused by a **full Ceph
 (S3) cold-tier**. It watches the Ceph account's used-quota ratio through a
 Thanos/Prometheus API and, when usage crosses a configurable threshold
-(default **90%**), puts the ClickHouse cluster into a **safe read-only state**:
+(default **90%**), puts the ClickHouse cluster into a **safe state**:
 
 - `SYSTEM STOP MERGES`, `SYSTEM STOP TTL MERGES`, `SYSTEM STOP MOVES`
   (the last also stops TTL moves) — nothing new gets written to S3.
-- The application user(s) (e.g. `default`) are made **read-only** so no new
-  inserts land, while an **admin** user can still `SELECT` and, crucially,
-  **delete data** (`ALTER TABLE ... DROP PARTITION`) to free space.
+- The application user(s) (e.g. `default`) get their **INSERTs blocked** —
+  and *only* their INSERTs. They keep `SELECT` and, crucially, **every delete
+  path** (`ALTER TABLE ... DROP PARTITION`, `TRUNCATE`, `ALTER ... DELETE`,
+  lightweight `DELETE`), so the locked users can free up space **themselves**
+  without needing an admin.
 
 When usage drops back below the (configurable) unlock threshold, the guard
 **automatically restores** normal operation.
@@ -22,34 +24,51 @@ image; the image is shipped as a `.tar` for `docker load`.
 ## How the lock works (and why it's safe with GitOps)
 
 The clusters here are managed by the ClickHouse operator under ArgoCD, and the
-`default` user is defined in XML — so `ALTER USER` cannot change it, and the guard
-must **not** touch the `ClickHouseInstallation` CR (ArgoCD would revert it).
+`default` user is defined in XML — so `ALTER USER` / `GRANT` / `REVOKE` cannot
+change it, and the guard must **not** touch the `ClickHouseInstallation` CR
+(ArgoCD would revert it).
 
-Instead the guard creates a **SQL settings profile** and assigns it to the
-locked users:
-
-```sql
-CREATE SETTINGS PROFILE IF NOT EXISTS s3guard_readonly SETTINGS readonly = 1 TO default;
-```
-
-The assignment lives on the *profile* object (SQL-managed access storage), not
-on the XML-defined user, so it works without editing operator config and
-survives independently of the CR. Unlock simply drops the profile:
+A settings profile with `readonly = 1` would block deletes too, so instead the
+guard creates a **SQL quota** that caps only the INSERT query count and assigns
+it to the locked users:
 
 ```sql
-DROP SETTINGS PROFILE IF EXISTS s3guard_readonly;
+CREATE QUOTA IF NOT EXISTS s3guard_block_inserts
+  FOR INTERVAL 1 year MAX query_inserts = 1 TO default;
 ```
 
-`readonly = 1` blocks INSERT/DDL for the locked user but still allows SELECT.
-The guard's own admin user has its own profile and is unaffected.
-**This was verified end-to-end against a real ClickHouse** (see `tests/e2e/`).
+Quotas count queries *per query kind*: this rejects `INSERT` with
+`QUOTA_EXCEEDED` while `SELECT`, `ALTER ... DELETE`, `DROP PARTITION`,
+`TRUNCATE` and lightweight `DELETE` pass untouched. The assignment lives on
+the *quota* object (SQL-managed access storage), not on the XML-defined user,
+so it works without editing operator config and survives independently of the
+CR. Unlock simply drops the quota:
+
+```sql
+DROP QUOTA IF EXISTS s3guard_block_inserts;
+```
+
+Semantics verified empirically against a live server (see `tests/e2e/`):
+
+- **A max of `0` means "unlimited" in ClickHouse**, so `1` is the tightest
+  usable limit. The quota check is post-increment, so **exactly one INSERT per
+  node/user can slip through at lock time** before blocking engages. It lands
+  on hot storage (the S3 danger — merges/moves — is already stopped), so this
+  is harmless.
+- **Quotas bite immediately, even for already-open native sessions** — unlike
+  settings profiles, which only apply to new sessions. A long-lived client's
+  very next INSERT on an existing connection is rejected.
+- `CREATE QUOTA IF NOT EXISTS` never resets an existing quota's counters, so
+  the guard's per-cycle re-assert keeps the lock airtight.
+
+The guard's own admin user is not in `locked_users` and is unaffected.
 
 The guard **re-asserts the full lock every cycle** while locked. `SYSTEM STOP …`
 state is in-memory and per-node, so re-asserting heals any node that restarted;
 all statements are idempotent.
 
 State is **derived, not stored**: on startup the guard checks whether the
-settings profile exists to learn whether the cluster is already locked, then
+insert-blocking quota exists to learn whether the cluster is already locked, then
 converges to the metric-driven desired state. No PVC, no leader election.
 
 ---
@@ -69,9 +88,9 @@ tests/                   pytest unit tests (mocked HTTP)
 tests/e2e/               live ClickHouse + mock-Thanos end-to-end check
 Dockerfile               python:3.12-slim, non-root, OpenShift arbitrary-UID
 build.sh                 buildx (linux/amd64) -> docker save -> image .tar
-clickhouse-s3-guard-1.0.0.tar          prebuilt image (deliverable)
+clickhouse-s3-guard-1.1.0.tar          prebuilt image (deliverable)
 helm/clickhouse-s3-guard/              Helm chart
-helm/clickhouse-s3-guard-1.0.0.tgz     packaged chart (deliverable)
+helm/clickhouse-s3-guard-1.1.0.tgz     packaged chart (deliverable)
 ```
 
 ---
@@ -80,16 +99,16 @@ helm/clickhouse-s3-guard-1.0.0.tgz     packaged chart (deliverable)
 
 ### 1. Load & push the image
 
-The prebuilt image is `clickhouse-s3-guard-1.0.0.tar` (linux/amd64). On a host
+The prebuilt image is `clickhouse-s3-guard-1.1.0.tar` (linux/amd64). On a host
 with access to your Artifactory:
 
 ```bash
-docker load -i clickhouse-s3-guard-1.0.0.tar
-docker tag clickhouse-s3-guard:1.0.0 <artifactory>/<repo>/clickhouse-s3-guard:1.0.0
-docker push <artifactory>/<repo>/clickhouse-s3-guard:1.0.0
+docker load -i clickhouse-s3-guard-1.1.0.tar
+docker tag clickhouse-s3-guard:1.1.0 <artifactory>/<repo>/clickhouse-s3-guard:1.1.0
+docker push <artifactory>/<repo>/clickhouse-s3-guard:1.1.0
 ```
 
-To rebuild from source on an internet-connected host: `./build.sh 1.0.0`.
+To rebuild from source on an internet-connected host: `./build.sh 1.1.0`.
 
 ### 2. Prepare the ClickHouse admin user
 
@@ -98,7 +117,7 @@ commands. Grant (once, via your normal GitOps user management):
 
 ```sql
 -- minimum privileges the guard needs
-GRANT CREATE SETTINGS PROFILE, DROP SETTINGS PROFILE ON *.* TO admin;
+GRANT CREATE QUOTA, DROP QUOTA ON *.* TO admin;
 GRANT SYSTEM MERGES, SYSTEM TTL MERGES, SYSTEM MOVES ON *.* TO admin;
 -- if kill_insert_queries is enabled:
 GRANT KILL QUERY ON *.* TO admin;
@@ -119,7 +138,7 @@ important fields:
 | `config.clickhouse.host` | ClickHouse cluster service DNS |
 | `config.clickhouse.username` | admin user (must NOT be in `locked_users`) |
 | `config.clickhouse.cluster_name` | name in `system.clusters` / `ON CLUSTER` |
-| `config.clickhouse.locked_users` | users made read-only (e.g. `[default]`) |
+| `config.clickhouse.locked_users` | users whose INSERTs are blocked on lock (e.g. `[default]`) — they keep reads and deletes |
 | `config.guard.threshold_pct` | lock threshold (default 90) |
 | `config.guard.unlock_threshold_pct` | unlock threshold (default = lock) |
 | `secret.*` | Thanos API key + ClickHouse password |
@@ -134,7 +153,7 @@ Secrets — two options:
 Install (one release per cluster):
 
 ```bash
-helm install ch-guard-mycluster helm/clickhouse-s3-guard-1.0.0.tgz \
+helm install ch-guard-mycluster helm/clickhouse-s3-guard-1.1.0.tgz \
   -n <namespace> \
   -f my-values.yaml
 ```
@@ -202,16 +221,21 @@ Suggested alerts: `s3guard_state == 1` (cluster locked, needs attention);
 ## Runbook — cluster is LOCKED (`s3guard_state = 1`)
 
 1. **Confirm** it's a real space issue: `curl …/metrics | grep s3guard_storage_used_pct`.
-2. **Free space using the ClickHouse admin user** — the safe path:
+2. **Free space — any locked user can do this themself** (an admin works too):
    ```sql
    -- inspect what's on the cold (s3) volume
    SELECT database, table, partition, disk_name, sum(bytes_on_disk) AS b
    FROM system.parts WHERE active AND disk_name LIKE '%s3%'
    GROUP BY 1,2,3,4 ORDER BY b DESC LIMIT 20;
 
-   -- drop old partitions to reclaim S3 space
+   -- drop old partitions to reclaim S3 space IMMEDIATELY
    ALTER TABLE db.table DROP PARTITION 'YYYYMM';
    ```
+   Use `DROP PARTITION` / `TRUNCATE` — they free S3 space immediately.
+   `ALTER ... DELETE` and lightweight `DELETE` are *accepted* while locked but
+   only **queue**: mutations run in the merge pool, which the lock has stopped
+   (deliberately — mutations rewrite parts, i.e. write *new* objects to the
+   already-full S3). They execute once the guard unlocks.
    > **NEVER delete objects directly from the Ceph bucket.** ClickHouse tracks
    > every S3 object in its metadata; deleting objects out from under it is
    > exactly what causes the corruption this guard exists to prevent. Always
@@ -221,17 +245,21 @@ Suggested alerts: `s3guard_state == 1` (cluster locked, needs attention);
    automatically. No manual action needed.
 4. **Manual override**, if ever required:
    ```sql
-   DROP SETTINGS PROFILE IF EXISTS s3guard_readonly;   -- re-enable inserts
+   DROP QUOTA IF EXISTS s3guard_block_inserts;   -- re-enable inserts
    SYSTEM START MERGES; SYSTEM START TTL MERGES; SYSTEM START MOVES;
    ```
    (The guard will re-lock on the next cycle if usage is still high.)
 
 ### Caveats
 
-- Settings profiles apply to **new sessions**. Clients holding long-lived
-  native-protocol connections may keep inserting until they reconnect. Enable
-  `config.clickhouse.actions.kill_insert_queries` to `KILL` their running
-  inserts at lock time.
+- The quota check is post-increment and `0` means unlimited, so **one INSERT
+  per node/user can slip through at lock time**; every subsequent one is
+  rejected. It lands on hot storage — harmless for the S3-full scenario.
+- Quotas apply per query, so even long-lived native connections are blocked
+  from their next INSERT. `kill_insert_queries` only matters for inserts
+  already *running* at the moment of lock.
+- INSERTs are the only thing blocked for locked users — DDL like
+  `CREATE TABLE` stays available (by design: you asked for inserts only).
 - The guard is single-replica by design (in-memory state). If its pod is down,
   the cluster is simply unguarded — it does not fail the cluster.
 

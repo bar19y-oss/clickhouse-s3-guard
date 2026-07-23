@@ -73,9 +73,9 @@ def test_unknown_key_rejected(tmp_path):
         load(write(tmp_path, VALID + "\nguard:\n  treshold_pct: 90\n"))
 
 
-def test_bad_profile_name_rejected(tmp_path):
-    with pytest.raises(ConfigError, match="profile_name"):
-        load(write(tmp_path, VALID + "\n  profile_name: \"bad name; DROP\"\n"))
+def test_bad_quota_name_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="quota_name"):
+        load(write(tmp_path, VALID + "\n  quota_name: \"bad name; DROP\"\n"))
 
 
 def test_guard_user_cannot_lock_itself(tmp_path):

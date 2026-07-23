@@ -11,7 +11,9 @@ Check status:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "s3guard.fullname" . }} 8080:{{ .Values.service.port }}
   curl localhost:8080/metrics | grep s3guard_
 
-s3guard_state 1  => cluster is LOCKED. Free space via the ClickHouse admin user
-(e.g. ALTER TABLE ... DROP PARTITION). NEVER delete objects straight from the
-Ceph bucket. The guard unlocks automatically once usage drops below the
-unlock threshold for {{ .Values.config.guard.checks_to_unlock }} consecutive checks.
+s3guard_state 1  => cluster is LOCKED: inserts by the locked users are blocked,
+but they can still free space themselves (ALTER TABLE ... DROP PARTITION frees
+S3 immediately; ALTER/lightweight DELETEs are accepted but queue until unlock).
+NEVER delete objects straight from the Ceph bucket. The guard unlocks
+automatically once usage drops below the unlock threshold for
+{{ .Values.config.guard.checks_to_unlock }} consecutive checks.

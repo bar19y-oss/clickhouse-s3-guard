@@ -54,14 +54,15 @@ def start_mock_thanos():
     return f"http://127.0.0.1:{srv.server_port}"
 
 
-def ch_query(sql, user="admin", password="adminpass"):
-    r = requests.post(f"{CH_HTTP}/?user={user}&password={password}",
-                      data=sql.encode())
+def ch_query(sql, user="admin", password="adminpass", **settings):
+    params = {"user": user, "password": password, **settings}
+    r = requests.post(CH_HTTP, params=params, data=sql.encode(), timeout=30)
     return r.status_code, r.text
 
 
 def default_insert():
-    return ch_query("INSERT INTO t_e2e VALUES (1)", user="default", password="")
+    return ch_query("INSERT INTO t_e2e VALUES ('2026-01-01', 1)",
+                    user="default", password="")
 
 
 def check(name, cond):
@@ -77,11 +78,13 @@ check.failed = 0
 def main():
     thanos_url = start_mock_thanos()
 
-    # Fresh table each run.
+    # Fresh partitioned table each run (partitions so the locked user can
+    # exercise DROP PARTITION).
     ch_query("DROP TABLE IF EXISTS t_e2e SYNC")
-    ch_query("CREATE TABLE t_e2e (x UInt32) ENGINE = MergeTree ORDER BY x")
-    # Make sure we start clean (no leftover profile).
-    ch_query("DROP SETTINGS PROFILE IF EXISTS s3guard_readonly")
+    ch_query("CREATE TABLE t_e2e (d Date, x UInt32) ENGINE = MergeTree "
+             "PARTITION BY toYYYYMM(d) ORDER BY x")
+    # Make sure we start clean (no leftover quota).
+    ch_query("DROP QUOTA IF EXISTS s3guard_block_inserts")
 
     cfg = Config(
         thanos=ThanosConfig(url=thanos_url,
@@ -115,22 +118,46 @@ def main():
     check("LOCKED after 2 breaches", guard.state == State.LOCKED)
 
     # 3) Locked effects: default INSERT blocked, SELECT allowed.
+    # Quota counters start at zero when the lock is created and the check is
+    # post-increment, so at most ONE insert can slip through; every one after
+    # that must be rejected with QUOTA_EXCEEDED.
+    default_insert()  # the potential one-off leak
     code, body = default_insert()
     check("default INSERT blocked when locked",
-          code != 200 and "READONLY" in body)
+          code != 200 and "QUOTA_EXCEEDED" in body)
+    code, body = default_insert()
+    check("default INSERT stays blocked", code != 200)
     code, _ = ch_query("SELECT count() FROM t_e2e", user="default", password="")
     check("default SELECT still works when locked", code == 200)
 
-    # 4) Admin can still write / delete to free space.
-    code, _ = ch_query("INSERT INTO t_e2e VALUES (42)")
+    # 4) THE LOCKED USER can free up space themself.
+    # Mutation-based deletes (ALTER DELETE / lightweight DELETE) are ACCEPTED
+    # but only queue while locked: they run in the merge pool, which
+    # SYSTEM STOP MERGES has stopped (deliberately - mutations REWRITE parts,
+    # i.e. write new objects to the already-full S3). They execute on unlock.
+    # Instant reclamation is DROP PARTITION / TRUNCATE, which work fully.
+    code, _ = ch_query("ALTER TABLE t_e2e DELETE WHERE x = 1",
+                       user="default", password="")
+    check("default ALTER DELETE accepted (queued) when locked", code == 200)
+    code, _ = ch_query("DELETE FROM t_e2e WHERE x = 2",
+                       user="default", password="",
+                       lightweight_deletes_sync=0)
+    check("default lightweight DELETE accepted (queued) when locked",
+          code == 200)
+    code, _ = ch_query("ALTER TABLE t_e2e DROP PARTITION '202601'",
+                       user="default", password="")
+    check("default DROP PARTITION frees space when locked", code == 200)
+
+    # 5) Admin is unaffected either way.
+    code, _ = ch_query("INSERT INTO t_e2e VALUES ('2026-02-01', 42)")
     check("admin INSERT works when locked", code == 200)
     code, _ = ch_query("ALTER TABLE t_e2e DELETE WHERE x = 42")
     check("admin can delete data when locked", code == 200)
 
-    # 5) Profile marker present -> is_locked detects it.
+    # 6) Quota marker present -> is_locked detects it.
     check("is_locked() detects lock", ClickHouseClient(cfg.clickhouse).is_locked())
 
-    # 6) Restart mid-lock: new Guard derives LOCKED from the cluster.
+    # 7) Restart mid-lock: new Guard derives LOCKED from the cluster.
     guard2 = Guard(cfg, ThanosClient(cfg.thanos),
                    ClickHouseClient(cfg.clickhouse), Metrics())
     usage["pct"] = 95
@@ -138,17 +165,17 @@ def main():
     check("fresh guard derives LOCKED after restart",
           guard2.state == State.LOCKED)
 
-    # 7) Free space: drop below threshold, 2 clears -> unlock.
+    # 8) Free space: drop below threshold, 2 clears -> unlock.
     usage["pct"] = 80
     guard.tick()
     check("still LOCKED after 1 clear", guard.state == State.LOCKED)
     guard.tick()
     check("NORMAL after 2 clears", guard.state == State.NORMAL)
 
-    # 8) Unlocked effects restored.
+    # 9) Unlocked effects restored.
     code, _ = default_insert()
     check("default INSERT works again after unlock", code == 200)
-    check("profile removed after unlock",
+    check("quota removed after unlock",
           not ClickHouseClient(cfg.clickhouse).is_locked())
 
     # Cleanup.

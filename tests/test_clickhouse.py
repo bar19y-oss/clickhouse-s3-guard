@@ -18,15 +18,15 @@ def test_lock_statements_full():
         "SYSTEM STOP MERGES",
         "SYSTEM STOP TTL MERGES",
         "SYSTEM STOP MOVES",
-        "CREATE SETTINGS PROFILE IF NOT EXISTS `s3guard_readonly` "
-        "SETTINGS readonly = 1 TO `default`, `app-user`",
+        "CREATE QUOTA IF NOT EXISTS `s3guard_block_inserts` "
+        "FOR INTERVAL 1 year MAX query_inserts = 1 TO `default`, `app-user`",
     ]
 
 
-def test_unlock_statements_drop_profile_first():
+def test_unlock_statements_drop_quota_first():
     client = make_client()
     stmts = client.unlock_statements()
-    assert stmts[0] == "DROP SETTINGS PROFILE IF EXISTS `s3guard_readonly`"
+    assert stmts[0] == "DROP QUOTA IF EXISTS `s3guard_block_inserts`"
     assert "SYSTEM START MERGES" in stmts
     assert "SYSTEM START TTL MERGES" in stmts
     assert "SYSTEM START MOVES" in stmts
@@ -35,7 +35,7 @@ def test_unlock_statements_drop_profile_first():
 def test_actions_toggle_statements():
     client = make_client(actions=ClickHouseActions(
         stop_merges=True, stop_ttl_merges=False, stop_moves=False,
-        make_users_readonly=False))
+        block_inserts=False))
     assert client.lock_statements() == ["SYSTEM STOP MERGES"]
     assert client.unlock_statements() == ["SYSTEM START MERGES"]
 

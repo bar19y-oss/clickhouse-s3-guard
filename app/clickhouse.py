@@ -115,16 +115,31 @@ class ClickHouseClient:
 
     # ------------------------------------------------------------ lock/unlock
 
-    def _profile_statements(self, lock: bool) -> list[str]:
+    def _quota_statements(self, lock: bool) -> list[str]:
+        """Block INSERTs only, via a quota - deletes and reads stay allowed.
+
+        A quota with MAX query_inserts = 1 rejects INSERT queries while leaving
+        SELECT, ALTER ... DELETE, DROP PARTITION, TRUNCATE and lightweight
+        DELETE untouched, so locked users can free up S3 space themselves.
+        Notes (verified against a live server):
+          - a max of 0 means "unlimited" in ClickHouse, so 1 is the tightest
+            usable limit; the check is post-increment, meaning ONE insert per
+            node/user/interval slips through before blocking kicks in (it lands
+            on hot storage - harmless for the S3-full scenario);
+          - unlike settings profiles, quotas apply to already-open native
+            sessions on their very next query;
+          - CREATE ... IF NOT EXISTS never resets an existing quota's counters,
+            so the per-cycle re-assert keeps the lock airtight.
+        """
         cfg = self._cfg
-        profile = _quote_ident(cfg.profile_name)
+        quota = _quote_ident(cfg.quota_name)
         if lock:
             users = ", ".join(_quote_ident(u) for u in cfg.locked_users)
             return [
-                f"CREATE SETTINGS PROFILE IF NOT EXISTS {profile} "
-                f"SETTINGS readonly = 1 TO {users}"
+                f"CREATE QUOTA IF NOT EXISTS {quota} "
+                f"FOR INTERVAL 1 year MAX query_inserts = 1 TO {users}"
             ]
-        return [f"DROP SETTINGS PROFILE IF EXISTS {profile}"]
+        return [f"DROP QUOTA IF EXISTS {quota}"]
 
     def _system_statements(self, lock: bool) -> list[str]:
         verb = "STOP" if lock else "START"
@@ -140,14 +155,14 @@ class ClickHouseClient:
 
     def lock_statements(self) -> list[str]:
         stmts = self._system_statements(lock=True)
-        if self._cfg.actions.make_users_readonly:
-            stmts += self._profile_statements(lock=True)
+        if self._cfg.actions.block_inserts:
+            stmts += self._quota_statements(lock=True)
         return stmts
 
     def unlock_statements(self) -> list[str]:
         stmts = []
-        if self._cfg.actions.make_users_readonly:
-            stmts += self._profile_statements(lock=False)
+        if self._cfg.actions.block_inserts:
+            stmts += self._quota_statements(lock=False)
         stmts += self._system_statements(lock=False)
         return stmts
 
@@ -172,23 +187,23 @@ class ClickHouseClient:
         try:
             self._run_everywhere(stmt)
         except ClickHouseError as exc:
-            # Best effort - the readonly profile already blocks new inserts.
+            # Best effort - the quota already blocks new inserts.
             log.warning("kill_insert_queries failed (non-fatal): %s", exc)
 
     # ----------------------------------------------------------------- state
 
     def is_locked(self) -> bool:
-        """Detect an existing lock via the settings profile.
+        """Detect an existing lock via the insert-blocking quota.
 
-        If make_users_readonly is disabled there is no persistent marker
+        If block_inserts is disabled there is no persistent marker
         (SYSTEM STOP state is not queryable), so we conservatively report
         False and let the metric-driven loop converge.
         """
-        if not self._cfg.actions.make_users_readonly:
+        if not self._cfg.actions.block_inserts:
             return False
-        profile = _quote_str(self._cfg.profile_name)
+        quota = _quote_str(self._cfg.quota_name)
         out = self.execute(
-            "SELECT count() FROM system.settings_profiles "
-            f"WHERE name = {profile} FORMAT TSV"
+            "SELECT count() FROM system.quotas "
+            f"WHERE name = {quota} FORMAT TSV"
         )
         return out.strip() != "0"
