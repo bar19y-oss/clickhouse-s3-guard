@@ -26,7 +26,7 @@ def test_valid_config_with_defaults(tmp_path):
     assert cfg.clickhouse.locked_users == ["default"]
     assert cfg.clickhouse.execution_strategy == "on_cluster"
     assert "my-account" in cfg.thanos.resolved_query_used()
-    assert cfg.thanos.resolved_query_max().startswith("ceph_account_max_quota")
+    assert cfg.thanos.resolved_query_max().startswith("ceph_accounts_max_quota")
 
 
 def test_env_secrets(tmp_path, monkeypatch):

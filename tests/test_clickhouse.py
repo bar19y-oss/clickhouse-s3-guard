@@ -77,3 +77,61 @@ def test_single_node_no_suffix(monkeypatch):
                         lambda sql, host=None: executed.append((sql, host)) or "")
     client._run_everywhere("SYSTEM STOP MERGES")
     assert executed == [("SYSTEM STOP MERGES", None)]
+
+
+def test_exemption_statements_quoting_and_placement():
+    client = make_client()
+    stmts = client.exemption_statements(["system.query_log", "db.my-table"])
+    assert stmts == [
+        "SYSTEM START MERGES{on_cluster} `system`.`query_log`",
+        "SYSTEM START TTL MERGES{on_cluster} `system`.`query_log`",
+        "SYSTEM START MERGES{on_cluster} `db`.`my-table`",
+        "SYSTEM START TTL MERGES{on_cluster} `db`.`my-table`",
+    ]
+
+
+def test_exemption_statements_respect_action_toggles():
+    client = make_client(actions=ClickHouseActions(
+        stop_merges=True, stop_ttl_merges=False))
+    stmts = client.exemption_statements(["system.part_log"])
+    assert stmts == ["SYSTEM START MERGES{on_cluster} `system`.`part_log`"]
+
+
+def test_on_cluster_marker_placement(monkeypatch):
+    """Per-table SYSTEM commands need ON CLUSTER after the verb, not appended."""
+    client = make_client(execution_strategy="on_cluster")
+    executed = []
+    monkeypatch.setattr(client, "execute",
+                        lambda sql, host=None: executed.append(sql) or "")
+    client._run_everywhere("SYSTEM START MERGES{on_cluster} `system`.`query_log`")
+    assert executed == [
+        "SYSTEM START MERGES ON CLUSTER 'mycluster' `system`.`query_log`"]
+
+
+def test_on_cluster_marker_stripped_single_node(monkeypatch):
+    client = make_client(execution_strategy="single_node", cluster_name="")
+    executed = []
+    monkeypatch.setattr(client, "execute",
+                        lambda sql, host=None: executed.append(sql) or "")
+    client._run_everywhere("SYSTEM START MERGES{on_cluster} `system`.`query_log`")
+    assert executed == ["SYSTEM START MERGES `system`.`query_log`"]
+
+
+def test_kill_query_on_cluster_placement(monkeypatch):
+    """KILL QUERY rejects a trailing ON CLUSTER - it must follow the verb."""
+    client = make_client(execution_strategy="on_cluster")
+    executed = []
+    monkeypatch.setattr(client, "execute",
+                        lambda sql, host=None: executed.append(sql) or "")
+    client._kill_inserts()
+    assert executed == [
+        "KILL QUERY ON CLUSTER 'mycluster' WHERE user IN ('default', 'app-user') "
+        "AND query_kind = 'Insert' ASYNC"]
+
+
+def test_exemption_tables_merges_discovery_and_config(monkeypatch):
+    client = make_client(merge_exempt_tables=["db.extra", "system.query_log"])
+    monkeypatch.setattr(client, "execute",
+                        lambda sql, host=None: "system.query_log\nsystem.part_log\n")
+    assert client.exemption_tables() == [
+        "system.query_log", "system.part_log", "db.extra"]

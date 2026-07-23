@@ -50,6 +50,12 @@ class FakeClickHouse:
     def unlock_statements(self):
         return ["SYSTEM START MERGES"]
 
+    def exemption_tables(self):
+        return ["system.query_log"]
+
+    def exemption_statements(self, tables):
+        return [f"SYSTEM START MERGES{{on_cluster}} {t}" for t in tables]
+
 
 def make_guard(**guard_kwargs):
     defaults = dict(threshold_pct=90, check_interval_seconds=60,

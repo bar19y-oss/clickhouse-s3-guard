@@ -72,6 +72,10 @@ class ClickHouseActions:
     stop_moves: bool = True
     block_inserts: bool = True
     kill_insert_queries: bool = False
+    # Keep merges running for system.*_log tables while locked. They receive
+    # constant internal inserts; freezing their merges accumulates parts until
+    # "too many parts" errors. They live on local disk, never on the S3 tier.
+    exempt_system_logs: bool = True
 
 
 @dataclass
@@ -85,6 +89,9 @@ class ClickHouseConfig:
     execution_strategy: str = "on_cluster"
     locked_users: list = field(default_factory=lambda: ["default"])
     quota_name: str = "s3guard_block_inserts"
+    # Extra db.table names to keep merging while locked (on top of the
+    # system.*_log tables covered by actions.exempt_system_logs).
+    merge_exempt_tables: list = field(default_factory=list)
     actions: ClickHouseActions = field(default_factory=ClickHouseActions)
     tls: TLSConfig = field(default_factory=TLSConfig)
     timeout_seconds: float = 30.0
@@ -181,6 +188,8 @@ def validate(cfg: Config) -> None:
         raise ConfigError("clickhouse.locked_users must not be empty when block_inserts is on")
     for user in cfg.clickhouse.locked_users:
         _validate_identifier(user, "clickhouse.locked_users entry")
+    for table in cfg.clickhouse.merge_exempt_tables:
+        _validate_identifier(table, "clickhouse.merge_exempt_tables entry")
     if cfg.clickhouse.username in cfg.clickhouse.locked_users:
         raise ConfigError(
             f"the guard's own user {cfg.clickhouse.username!r} must not be in "

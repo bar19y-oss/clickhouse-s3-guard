@@ -86,11 +86,11 @@ app/                     Python application (stdlib + requests + PyYAML)
   main.py                entrypoint & control loop
 tests/                   pytest unit tests (mocked HTTP)
 tests/e2e/               live ClickHouse + mock-Thanos end-to-end check
-Dockerfile               python:3.12-slim, non-root, OpenShift arbitrary-UID
+Dockerfile               python:3.11-slim, non-root, OpenShift arbitrary-UID
 build.sh                 buildx (linux/amd64) -> docker save -> image .tar
-clickhouse-s3-guard-1.1.0.tar          prebuilt image (deliverable)
+clickhouse-s3-guard-1.2.0.tar          prebuilt image (deliverable)
 helm/clickhouse-s3-guard/              Helm chart
-helm/clickhouse-s3-guard-1.1.0.tgz     packaged chart (deliverable)
+helm/clickhouse-s3-guard-1.2.0.tgz     packaged chart (deliverable)
 ```
 
 ---
@@ -99,16 +99,16 @@ helm/clickhouse-s3-guard-1.1.0.tgz     packaged chart (deliverable)
 
 ### 1. Load & push the image
 
-The prebuilt image is `clickhouse-s3-guard-1.1.0.tar` (linux/amd64). On a host
+The prebuilt image is `clickhouse-s3-guard-1.2.0.tar` (linux/amd64). On a host
 with access to your Artifactory:
 
 ```bash
-docker load -i clickhouse-s3-guard-1.1.0.tar
-docker tag clickhouse-s3-guard:1.1.0 <artifactory>/<repo>/clickhouse-s3-guard:1.1.0
-docker push <artifactory>/<repo>/clickhouse-s3-guard:1.1.0
+docker load -i clickhouse-s3-guard-1.2.0.tar
+docker tag clickhouse-s3-guard:1.2.0 <artifactory>/<repo>/clickhouse-s3-guard:1.2.0
+docker push <artifactory>/<repo>/clickhouse-s3-guard:1.2.0
 ```
 
-To rebuild from source on an internet-connected host: `./build.sh 1.1.0`.
+To rebuild from source on an internet-connected host: `./build.sh 1.2.0`.
 
 ### 2. Prepare the ClickHouse admin user
 
@@ -153,7 +153,7 @@ Secrets — two options:
 Install (one release per cluster):
 
 ```bash
-helm install ch-guard-mycluster helm/clickhouse-s3-guard-1.1.0.tgz \
+helm install ch-guard-mycluster helm/clickhouse-s3-guard-1.2.0.tgz \
   -n <namespace> \
   -f my-values.yaml
 ```
@@ -177,11 +177,20 @@ you've confirmed the metric reads and thresholds look right.
 See `helm/clickhouse-s3-guard/values.yaml` for the full annotated config. Notes:
 
 - **Ceph metrics.** Defaults query
-  `ceph_accounts_actual_used_quota{account="<account>"}` and
-  `ceph_account_max_quota{account="<account>"}`, ratio = used/max*100. If your
-  exporter uses different labels, set `config.thanos.query_used` /
-  `query_max` to full PromQL expressions (they must each resolve to a **single**
-  series).
+  `ceph_accounts_actual_used_quota{user_id="<account>", job=~"SDS-S3~.*"}` and
+  `ceph_accounts_max_quota{user_id="<account>", job=~"SDS-S3~.*"}`,
+  ratio = used/max*100. If your exporter uses different names or labels, set
+  `config.thanos.query_used` / `query_max` to full PromQL expressions (they
+  must each resolve to a **single** series).
+- **System log tables keep merging while locked.** A global `SYSTEM STOP
+  MERGES` also freezes `system.*_log` tables (query_log, part_log, text_log,
+  metric_log, …), which ClickHouse itself writes constantly — frozen merges
+  there accumulate parts until "too many parts" errors. The guard therefore
+  re-enables merges + TTL merges for every `system.*_log` MergeTree table
+  right after locking (`actions.exempt_system_logs`, default on). These
+  tables live on local disk, never on the guarded S3 tier. Add your own
+  always-merge tables via `clickhouse.merge_exempt_tables`. Moves stay
+  stopped for everything.
 - **Execution strategy.**
   - `on_cluster` (default) — runs statements with `ON CLUSTER '<name>'`
     (needs Keeper/ZooKeeper distributed DDL; standard for replicated clusters).

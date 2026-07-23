@@ -67,8 +67,11 @@ def make_client(mock, **kwargs):
 
 
 def test_fetch_usage_computes_pct(mock_thanos):
-    mock_thanos.responses['ceph_accounts_actual_used_quota{account="acct"}'] = 45e9
-    mock_thanos.responses['ceph_account_max_quota{account="acct"}'] = 50e9
+    # Key the mock off the resolved defaults so changing the default PromQL
+    # templates cannot silently break this test.
+    cfg = ThanosConfig(url=mock_thanos.url, account="acct")
+    mock_thanos.responses[cfg.resolved_query_used()] = 45e9
+    mock_thanos.responses[cfg.resolved_query_max()] = 50e9
     used, maximum, pct = make_client(mock_thanos).fetch_usage()
     assert used == 45e9 and maximum == 50e9
     assert pct == pytest.approx(90.0)
@@ -103,8 +106,9 @@ def test_nan_raises(mock_thanos):
 
 
 def test_zero_max_raises(mock_thanos):
-    mock_thanos.responses['ceph_accounts_actual_used_quota{account="acct"}'] = 10
-    mock_thanos.responses['ceph_account_max_quota{account="acct"}'] = 0
+    cfg = ThanosConfig(url=mock_thanos.url, account="acct")
+    mock_thanos.responses[cfg.resolved_query_used()] = 10
+    mock_thanos.responses[cfg.resolved_query_max()] = 0
     with pytest.raises(MetricMissing, match="max quota"):
         make_client(mock_thanos).fetch_usage()
 

@@ -4,7 +4,7 @@
 image:
   # After `docker load`, retag/push to your Artifactory and set it here.
   repository: clickhouse-s3-guard
-  tag: "1.1.0"
+  tag: "1.2.0"
   pullPolicy: IfNotPresent
 
 # Name of an image pull secret in this namespace (created separately), if your
@@ -52,12 +52,14 @@ config:
     host: "clickhouse-mycluster.myns.svc"   # cluster service (guard = admin user)
     port: 8123
     protocol: "http"               # or https
-    username: "admin"              # must have CREATE SETTINGS PROFILE + SYSTEM grants
+    username: "admin"              # must have CREATE/DROP QUOTA + SYSTEM grants
     cluster_name: "my_cluster"     # the cluster name in system.clusters / ON CLUSTER
     execution_strategy: "on_cluster"   # on_cluster | per_node | single_node
     locked_users:                  # users whose INSERTs are blocked on lock; they
       - default                    # keep SELECT and all delete paths (never the guard user)
     quota_name: "s3guard_block_inserts"
+    merge_exempt_tables: []        # extra db.table names that keep merging while
+                                   # locked (on top of the system.*_log tables)
     tls:
       ca_file: ""
       insecure_skip_verify: false
@@ -67,6 +69,9 @@ config:
       stop_moves: true             # also stops TTL moves
       block_inserts: true          # quota-based: blocks INSERT only, deletes/reads stay open
       kill_insert_queries: false   # KILL running inserts from locked users on lock
+      exempt_system_logs: true     # keep system.*_log tables merging while locked
+                                   # (they flush constantly; frozen merges cause
+                                   # "too many parts" - they live on local disk)
 
   guard:
     threshold_pct: 90              # lock at/above this Ceph usage percent

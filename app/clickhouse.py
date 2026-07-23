@@ -23,6 +23,23 @@ from .config import ClickHouseConfig
 
 log = logging.getLogger("s3guard.clickhouse")
 
+# Marker for where an ON CLUSTER clause belongs inside a statement. ClickHouse
+# only accepts a trailing clause for some statement kinds (verified live):
+# per-table SYSTEM commands and KILL QUERY require it right after the verb.
+# Statements without the marker get the clause appended.
+ONC = "{on_cluster}"
+
+# System log tables (query_log, part_log, text_log, metric_log, ...) receive a
+# constant stream of internal inserts. With merges globally stopped they pile
+# up parts until "too many parts" errors destabilize the server, so the guard
+# re-enables merges for them while locked - they live on local disk, never on
+# the guarded S3 tier.
+SYSTEM_LOG_TABLES_QUERY = (
+    "SELECT database || '.' || name FROM system.tables "
+    "WHERE database = 'system' AND name LIKE '%_log' "
+    "AND engine LIKE '%MergeTree' ORDER BY name FORMAT TSV"
+)
+
 
 class ClickHouseError(Exception):
     pass
@@ -32,6 +49,11 @@ def _quote_ident(name: str) -> str:
     # Names are already restricted by config validation; backticks guard the
     # ones containing '-' or '.'.
     return "`" + name.replace("`", "``") + "`"
+
+
+def _quote_table(name: str) -> str:
+    """Quote a possibly database-qualified table name (db.table)."""
+    return ".".join(_quote_ident(part) for part in name.split(".", 1))
 
 
 def _quote_str(value: str) -> str:
@@ -92,26 +114,35 @@ class ClickHouseClient:
             )
         return hosts
 
+    def _render(self, statement: str, with_cluster: bool) -> str:
+        """Resolve the ON CLUSTER marker (or append the clause) for a statement."""
+        if with_cluster:
+            clause = f" ON CLUSTER {_quote_str(self._cfg.cluster_name)}"
+            if ONC in statement:
+                return statement.replace(ONC, clause)
+            return statement + clause
+        return statement.replace(ONC, "")
+
     def _run_everywhere(self, statement: str) -> None:
         """Run a statement according to the execution strategy."""
         strategy = self._cfg.execution_strategy
         if strategy == "on_cluster":
-            cluster = _quote_str(self._cfg.cluster_name)
-            self.execute(f"{statement} ON CLUSTER {cluster}")
+            self.execute(self._render(statement, with_cluster=True))
         elif strategy == "per_node":
+            sql = self._render(statement, with_cluster=False)
             errors = []
             for host in self._discover_hosts():
                 try:
-                    self.execute(statement, host=host)
+                    self.execute(sql, host=host)
                 except ClickHouseError as exc:
                     errors.append(str(exc))
             if errors:
                 raise ClickHouseError(
-                    f"{len(errors)} node(s) failed for [{statement[:80]}]: "
+                    f"{len(errors)} node(s) failed for [{sql[:80]}]: "
                     + " | ".join(errors)
                 )
         else:  # single_node
-            self.execute(statement)
+            self.execute(self._render(statement, with_cluster=False))
 
     # ------------------------------------------------------------ lock/unlock
 
@@ -159,6 +190,53 @@ class ClickHouseClient:
             stmts += self._quota_statements(lock=True)
         return stmts
 
+    # ---------------------------------------------------- merge exemptions
+
+    def exemption_tables(self) -> list[str]:
+        """Tables that must keep merging while the cluster is locked."""
+        tables: list[str] = []
+        if self._cfg.actions.exempt_system_logs:
+            out = self.execute(SYSTEM_LOG_TABLES_QUERY)
+            tables += [line.strip() for line in out.splitlines() if line.strip()]
+        for name in self._cfg.merge_exempt_tables:
+            if name not in tables:
+                tables.append(name)
+        return tables
+
+    def exemption_statements(self, tables: list[str]) -> list[str]:
+        """Per-table SYSTEM START overrides, applied after the global stops.
+
+        Verified live: a per-table SYSTEM START MERGES re-enables merges for
+        that table even while the global SYSTEM STOP MERGES is in effect.
+        Moves stay stopped for every table - only merges/TTL merges are
+        exempted, and exempt tables live on local disk, not the S3 tier.
+        """
+        actions = self._cfg.actions
+        stmts = []
+        for table in tables:
+            qt = _quote_table(table)
+            if actions.stop_merges:
+                stmts.append(f"SYSTEM START MERGES{ONC} {qt}")
+            if actions.stop_ttl_merges:
+                stmts.append(f"SYSTEM START TTL MERGES{ONC} {qt}")
+        return stmts
+
+    def _apply_exemptions(self) -> None:
+        # Best effort: the lock's protective function must never fail because
+        # the exemptions did. The per-cycle re-assert retries anyway.
+        try:
+            stmts = self.exemption_statements(self.exemption_tables())
+        except ClickHouseError as exc:
+            log.warning("merge-exemption discovery failed (will retry next "
+                        "cycle): %s", exc)
+            return
+        for stmt in stmts:
+            try:
+                log.info("applying merge exemption: %s", stmt)
+                self._run_everywhere(stmt)
+            except ClickHouseError as exc:
+                log.warning("merge exemption failed (non-fatal): %s", exc)
+
     def unlock_statements(self) -> list[str]:
         stmts = []
         if self._cfg.actions.block_inserts:
@@ -170,6 +248,7 @@ class ClickHouseClient:
         for stmt in self.lock_statements():
             log.info("applying lock statement: %s", stmt)
             self._run_everywhere(stmt)
+        self._apply_exemptions()
         if self._cfg.actions.kill_insert_queries:
             self._kill_inserts()
 
@@ -180,8 +259,11 @@ class ClickHouseClient:
 
     def _kill_inserts(self) -> None:
         users = ", ".join(_quote_str(u) for u in self._cfg.locked_users)
+        # KILL QUERY only accepts ON CLUSTER right after the verb, never at
+        # the end (a trailing clause is a syntax error - verified live).
         stmt = (
-            f"KILL QUERY WHERE user IN ({users}) AND query_kind = 'Insert' ASYNC"
+            f"KILL QUERY{ONC} WHERE user IN ({users}) "
+            "AND query_kind = 'Insert' ASYNC"
         )
         log.info("killing running inserts: %s", stmt)
         try:

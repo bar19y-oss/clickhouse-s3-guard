@@ -83,6 +83,9 @@ def main():
     ch_query("DROP TABLE IF EXISTS t_e2e SYNC")
     ch_query("CREATE TABLE t_e2e (d Date, x UInt32) ENGINE = MergeTree "
              "PARTITION BY toYYYYMM(d) ORDER BY x")
+    # Table for the merge-exemption check (config exempts it below).
+    ch_query("DROP TABLE IF EXISTS t_exempt SYNC")
+    ch_query("CREATE TABLE t_exempt (x UInt32) ENGINE = MergeTree ORDER BY x")
     # Make sure we start clean (no leftover quota).
     ch_query("DROP QUOTA IF EXISTS s3guard_block_inserts")
 
@@ -94,6 +97,7 @@ def main():
             host="localhost", port=18123, username="admin", password="adminpass",
             execution_strategy="single_node", cluster_name="",
             locked_users=["default"],
+            merge_exempt_tables=["default.t_exempt"],
             actions=ClickHouseActions(kill_insert_queries=False)),
         guard=GuardSettings(threshold_pct=90, checks_to_lock=2,
                             checks_to_unlock=2, check_interval_seconds=1),
@@ -129,6 +133,27 @@ def main():
     check("default INSERT stays blocked", code != 200)
     code, _ = ch_query("SELECT count() FROM t_e2e", user="default", password="")
     check("default SELECT still works when locked", code == 200)
+    # Regression (bug report): under the old readonly=1 profile, HTTP clients
+    # that send settings with the query (Grafana etc. always pass
+    # add_http_cors_header) failed even on SELECT with "Cannot modify ...
+    # setting in readonly mode". The quota lock must not break this.
+    code, body = ch_query("SELECT count() FROM t_e2e",
+                          user="default", password="",
+                          add_http_cors_header=1)
+    check("default SELECT with client settings works when locked "
+          "(no readonly error)", code == 200 and "READONLY" not in body)
+
+    # Regression (bug report): with merges stopped globally, constantly-written
+    # tables (system.*_log) accumulate parts until "too many parts". Exempted
+    # tables must keep merging while locked. t_exempt is in
+    # merge_exempt_tables; the guard re-enabled its merges during lock().
+    for i in range(3):
+        ch_query(f"INSERT INTO t_exempt VALUES ({i})")
+    code, _ = ch_query("OPTIMIZE TABLE t_exempt FINAL")
+    _, parts = ch_query("SELECT count() FROM system.parts "
+                        "WHERE table = 't_exempt' AND active FORMAT TSV")
+    check("exempt table still merges while locked (parts collapsed)",
+          code == 200 and parts.strip() == "1")
 
     # 4) THE LOCKED USER can free up space themself.
     # Mutation-based deletes (ALTER DELETE / lightweight DELETE) are ACCEPTED
@@ -180,6 +205,7 @@ def main():
 
     # Cleanup.
     ch_query("DROP TABLE IF EXISTS t_e2e SYNC")
+    ch_query("DROP TABLE IF EXISTS t_exempt SYNC")
 
     print(f"\n{'ALL PASSED' if check.failed == 0 else str(check.failed)+' FAILED'}")
     return 1 if check.failed else 0
