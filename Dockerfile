@@ -1,7 +1,7 @@
 # ClickHouse S3 Guard image.
 # Built once on an internet-connected host; shipped as a .tar for `docker load`
 # into an air-gapped registry. All Python dependencies are baked in.
-FROM python:3.12-slim
+FROM python:3.11-slim
 
 # ---- dependencies (own layer for cache efficiency) --------------------------
 COPY requirements.txt /tmp/requirements.txt

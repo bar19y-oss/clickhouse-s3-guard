@@ -20,8 +20,8 @@ DEFAULT_CONFIG_PATH = "/etc/s3guard/config.yaml"
 # ClickHouse identifiers we interpolate into SQL. Conservative on purpose.
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_\-.]*$")
 
-DEFAULT_QUERY_USED = 'ceph_accounts_actual_used_quota{account="%(account)s"}'
-DEFAULT_QUERY_MAX = 'ceph_account_max_quota{account="%(account)s"}'
+DEFAULT_QUERY_USED = 'ceph_accounts_actual_used_quota{user_id="%(account)s", job=~"SDS-S3~.*"}'
+DEFAULT_QUERY_MAX = 'ceph_accounts_max_quota{user_id="%(account)s", job=~"SDS-S3~.*"}'
 
 EXECUTION_STRATEGIES = ("on_cluster", "per_node", "single_node")
 
