@@ -4,7 +4,7 @@
 image:
   # After `docker load`, retag/push to your Artifactory and set it here.
   repository: clickhouse-s3-guard
-  tag: "1.2.0"
+  tag: "1.3.0"
   pullPolicy: IfNotPresent
 
 # Name of an image pull secret in this namespace (created separately), if your
@@ -55,8 +55,14 @@ config:
     username: "admin"              # must have CREATE/DROP QUOTA + SYSTEM grants
     cluster_name: "my_cluster"     # the cluster name in system.clusters / ON CLUSTER
     execution_strategy: "on_cluster"   # on_cluster | per_node | single_node
-    locked_users:                  # users whose INSERTs are blocked on lock; they
-      - default                    # keep SELECT and all delete paths (never the guard user)
+    # On lock, EVERY user's INSERTs are blocked except the ones listed here
+    # (quota assigned TO ALL EXCEPT <these>) - including users created while
+    # the lock is active. Locked users keep SELECT and all delete paths.
+    # The guard's own username is always excluded automatically; names that
+    # don't exist on the cluster are filtered out safely.
+    excluded_users:
+      - admin
+      - operator
     quota_name: "s3guard_block_inserts"
     merge_exempt_tables: []        # extra db.table names that keep merging while
                                    # locked (on top of the system.*_log tables)

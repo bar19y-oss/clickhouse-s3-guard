@@ -5,7 +5,7 @@
 # Usage: ./build.sh [version]
 set -euo pipefail
 
-VERSION="${1:-1.2.0}"
+VERSION="${1:-1.3.0}"
 IMAGE="clickhouse-s3-guard:${VERSION}"
 TAR="clickhouse-s3-guard-${VERSION}.tar"
 PLATFORM="linux/amd64"   # OpenShift nodes are x86_64

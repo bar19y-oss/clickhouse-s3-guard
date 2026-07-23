@@ -30,12 +30,21 @@ change it, and the guard must **not** touch the `ClickHouseInstallation` CR
 
 A settings profile with `readonly = 1` would block deletes too, so instead the
 guard creates a **SQL quota** that caps only the INSERT query count and assigns
-it to the locked users:
+it to **every user except the exclusions** (`excluded_users`, default
+`[admin, operator]`, plus — always — the guard's own user):
 
 ```sql
 CREATE QUOTA IF NOT EXISTS s3guard_block_inserts
-  FOR INTERVAL 1 year MAX query_inserts = 1 TO default;
+  FOR INTERVAL 1 year MAX query_inserts = 1 TO ALL EXCEPT admin, operator;
+ALTER QUOTA IF EXISTS s3guard_block_inserts TO ALL EXCEPT admin, operator;
 ```
+
+`TO ALL EXCEPT` means users **created while the lock is active are covered
+automatically** — no list to maintain. The exclusion names are filtered
+against `system.users` first, because ClickHouse aborts the statement with
+`UNKNOWN_ROLE` if any name doesn't exist. The `ALTER` (which preserves quota
+counters — verified) converges exclusion-list changes on every re-assert
+cycle.
 
 Quotas count queries *per query kind*: this rejects `INSERT` with
 `QUOTA_EXCEEDED` while `SELECT`, `ALTER ... DELETE`, `DROP PARTITION`,
@@ -51,17 +60,17 @@ DROP QUOTA IF EXISTS s3guard_block_inserts;
 Semantics verified empirically against a live server (see `tests/e2e/`):
 
 - **A max of `0` means "unlimited" in ClickHouse**, so `1` is the tightest
-  usable limit. The quota check is post-increment, so **exactly one INSERT per
-  node/user can slip through at lock time** before blocking engages. It lands
-  on hot storage (the S3 danger — merges/moves — is already stopped), so this
-  is harmless.
+  usable limit. The quota check is post-increment and the counter is shared,
+  so **one INSERT per node can slip through at lock time** before blocking
+  engages. It lands on hot storage (the S3 danger — merges/moves — is already
+  stopped), so this is harmless.
 - **Quotas bite immediately, even for already-open native sessions** — unlike
   settings profiles, which only apply to new sessions. A long-lived client's
   very next INSERT on an existing connection is rejected.
 - `CREATE QUOTA IF NOT EXISTS` never resets an existing quota's counters, so
   the guard's per-cycle re-assert keeps the lock airtight.
 
-The guard's own admin user is not in `locked_users` and is unaffected.
+The guard's own admin user is always auto-excluded and is unaffected.
 
 The guard **re-asserts the full lock every cycle** while locked. `SYSTEM STOP …`
 state is in-memory and per-node, so re-asserting heals any node that restarted;
@@ -88,9 +97,9 @@ tests/                   pytest unit tests (mocked HTTP)
 tests/e2e/               live ClickHouse + mock-Thanos end-to-end check
 Dockerfile               python:3.11-slim, non-root, OpenShift arbitrary-UID
 build.sh                 buildx (linux/amd64) -> docker save -> image .tar
-clickhouse-s3-guard-1.2.0.tar          prebuilt image (deliverable)
+clickhouse-s3-guard-1.3.0.tar          prebuilt image (deliverable)
 helm/clickhouse-s3-guard/              Helm chart
-helm/clickhouse-s3-guard-1.2.0.tgz     packaged chart (deliverable)
+helm/clickhouse-s3-guard-1.3.0.tgz     packaged chart (deliverable)
 ```
 
 ---
@@ -99,16 +108,16 @@ helm/clickhouse-s3-guard-1.2.0.tgz     packaged chart (deliverable)
 
 ### 1. Load & push the image
 
-The prebuilt image is `clickhouse-s3-guard-1.2.0.tar` (linux/amd64). On a host
+The prebuilt image is `clickhouse-s3-guard-1.3.0.tar` (linux/amd64). On a host
 with access to your Artifactory:
 
 ```bash
-docker load -i clickhouse-s3-guard-1.2.0.tar
-docker tag clickhouse-s3-guard:1.2.0 <artifactory>/<repo>/clickhouse-s3-guard:1.2.0
-docker push <artifactory>/<repo>/clickhouse-s3-guard:1.2.0
+docker load -i clickhouse-s3-guard-1.3.0.tar
+docker tag clickhouse-s3-guard:1.3.0 <artifactory>/<repo>/clickhouse-s3-guard:1.3.0
+docker push <artifactory>/<repo>/clickhouse-s3-guard:1.3.0
 ```
 
-To rebuild from source on an internet-connected host: `./build.sh 1.2.0`.
+To rebuild from source on an internet-connected host: `./build.sh 1.3.0`.
 
 ### 2. Prepare the ClickHouse admin user
 
@@ -136,9 +145,9 @@ important fields:
 | `config.thanos.url` | Thanos query endpoint |
 | `config.thanos.account` | Ceph account watched (used in the default PromQL) |
 | `config.clickhouse.host` | ClickHouse cluster service DNS |
-| `config.clickhouse.username` | admin user (must NOT be in `locked_users`) |
+| `config.clickhouse.username` | admin user the guard connects as (auto-excluded from the lock) |
 | `config.clickhouse.cluster_name` | name in `system.clusters` / `ON CLUSTER` |
-| `config.clickhouse.locked_users` | users whose INSERTs are blocked on lock (e.g. `[default]`) — they keep reads and deletes |
+| `config.clickhouse.excluded_users` | users spared from the lock (default `[admin, operator]`); **everyone else** is insert-blocked, including users created mid-lock — they keep reads and deletes |
 | `config.guard.threshold_pct` | lock threshold (default 90) |
 | `config.guard.unlock_threshold_pct` | unlock threshold (default = lock) |
 | `secret.*` | Thanos API key + ClickHouse password |
@@ -153,7 +162,7 @@ Secrets — two options:
 Install (one release per cluster):
 
 ```bash
-helm install ch-guard-mycluster helm/clickhouse-s3-guard-1.2.0.tgz \
+helm install ch-guard-mycluster helm/clickhouse-s3-guard-1.3.0.tgz \
   -n <namespace> \
   -f my-values.yaml
 ```
@@ -261,9 +270,10 @@ Suggested alerts: `s3guard_state == 1` (cluster locked, needs attention);
 
 ### Caveats
 
-- The quota check is post-increment and `0` means unlimited, so **one INSERT
-  per node/user can slip through at lock time**; every subsequent one is
-  rejected. It lands on hot storage — harmless for the S3-full scenario.
+- The quota check is post-increment, `0` means unlimited, and the counter is
+  shared, so **one INSERT per node can slip through at lock time**; every
+  subsequent one is rejected. It lands on hot storage — harmless for the
+  S3-full scenario.
 - Quotas apply per query, so even long-lived native connections are blocked
   from their next INSERT. `kill_insert_queries` only matters for inserts
   already *running* at the moment of lock.

@@ -23,7 +23,7 @@ def test_valid_config_with_defaults(tmp_path):
     cfg = load(write(tmp_path, VALID))
     assert cfg.guard.threshold_pct == 90
     assert cfg.guard.unlock_threshold_pct == 90  # defaults to threshold
-    assert cfg.clickhouse.locked_users == ["default"]
+    assert cfg.clickhouse.excluded_users == ["admin", "operator"]
     assert cfg.clickhouse.execution_strategy == "on_cluster"
     assert "my-account" in cfg.thanos.resolved_query_used()
     assert cfg.thanos.resolved_query_max().startswith("ceph_accounts_max_quota")
@@ -78,9 +78,9 @@ def test_bad_quota_name_rejected(tmp_path):
         load(write(tmp_path, VALID + "\n  quota_name: \"bad name; DROP\"\n"))
 
 
-def test_guard_user_cannot_lock_itself(tmp_path):
-    with pytest.raises(ConfigError, match="lock itself out"):
-        load(write(tmp_path, VALID + "\n  locked_users: [default, admin]\n"))
+def test_bad_excluded_user_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="excluded_users"):
+        load(write(tmp_path, VALID + "\n  excluded_users: [\"bad name; DROP\"]\n"))
 
 
 def test_cluster_name_required_for_on_cluster(tmp_path):

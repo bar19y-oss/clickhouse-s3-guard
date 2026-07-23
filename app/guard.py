@@ -57,12 +57,15 @@ class Guard:
 
     def _apply_lock(self) -> None:
         if self.cfg.guard.dry_run:
-            stmts = self.clickhouse.lock_statements()
-            try:  # discovery is read-only, safe in dry run
+            # Discovery (excluded users, exempt tables) is read-only and
+            # therefore safe to perform in dry run.
+            try:
+                stmts = self.clickhouse.lock_statements()
                 stmts += self.clickhouse.exemption_statements(
                     self.clickhouse.exemption_tables())
             except ClickHouseError as exc:
-                log.warning("DRY RUN: exemption discovery failed: %s", exc)
+                log.warning("DRY RUN: lock statement discovery failed: %s", exc)
+                return
             log.warning("DRY RUN: would apply lock: %s", "; ".join(stmts))
             return
         self.clickhouse.lock()

@@ -96,7 +96,9 @@ def main():
         clickhouse=ClickHouseConfig(
             host="localhost", port=18123, username="admin", password="adminpass",
             execution_strategy="single_node", cluster_name="",
-            locked_users=["default"],
+            # "operator" doesn't exist in the test server - deliberately
+            # exercises the filter against system.users.
+            excluded_users=["admin", "operator"],
             merge_exempt_tables=["default.t_exempt"],
             actions=ClickHouseActions(kill_insert_queries=False)),
         guard=GuardSettings(threshold_pct=90, checks_to_lock=2,
@@ -173,11 +175,24 @@ def main():
                        user="default", password="")
     check("default DROP PARTITION frees space when locked", code == 200)
 
-    # 5) Admin is unaffected either way.
+    # 5) Admin (excluded) is unaffected either way.
     code, _ = ch_query("INSERT INTO t_e2e VALUES ('2026-02-01', 42)")
     check("admin INSERT works when locked", code == 200)
     code, _ = ch_query("ALTER TABLE t_e2e DELETE WHERE x = 42")
     check("admin can delete data when locked", code == 200)
+
+    # 5b) A user created WHILE locked is covered automatically (the quota is
+    # assigned TO ALL EXCEPT the exclusions, not to an enumerated list).
+    ch_query("CREATE USER IF NOT EXISTS newapp IDENTIFIED WITH no_password")
+    ch_query("GRANT INSERT, SELECT ON default.* TO newapp")
+    ch_query("INSERT INTO t_e2e VALUES ('2026-02-01', 7)",
+             user="newapp", password="")  # possible shared-counter leak
+    code, body = ch_query("INSERT INTO t_e2e VALUES ('2026-02-01', 8)",
+                          user="newapp", password="")
+    check("user created mid-lock is blocked from INSERT",
+          code != 200 and "QUOTA_EXCEEDED" in body)
+    code, _ = ch_query("SELECT count() FROM t_e2e", user="newapp", password="")
+    check("user created mid-lock can still SELECT", code == 200)
 
     # 6) Quota marker present -> is_locked detects it.
     check("is_locked() detects lock", ClickHouseClient(cfg.clickhouse).is_locked())
@@ -204,6 +219,7 @@ def main():
           not ClickHouseClient(cfg.clickhouse).is_locked())
 
     # Cleanup.
+    ch_query("DROP USER IF EXISTS newapp")
     ch_query("DROP TABLE IF EXISTS t_e2e SYNC")
     ch_query("DROP TABLE IF EXISTS t_exempt SYNC")
 

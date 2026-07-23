@@ -146,29 +146,63 @@ class ClickHouseClient:
 
     # ------------------------------------------------------------ lock/unlock
 
-    def _quota_statements(self, lock: bool) -> list[str]:
-        """Block INSERTs only, via a quota - deletes and reads stay allowed.
+    def _existing_users(self) -> list[str]:
+        out = self.execute("SELECT name FROM system.users ORDER BY name FORMAT TSV")
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def effective_exclusions(self) -> list[str]:
+        """Users spared from the lock: config list + the guard's own user.
+
+        Filtered against system.users because ClickHouse aborts the whole
+        CREATE/ALTER QUOTA statement with UNKNOWN_ROLE if any name in the TO
+        clause doesn't exist (verified live) - the config may legitimately
+        list users that only exist on some clusters.
+        """
+        existing = set(self._existing_users())
+        wanted = list(self._cfg.excluded_users) + [self._cfg.username]
+        result, seen = [], set()
+        for user in wanted:
+            if user in existing and user not in seen:
+                result.append(user)
+                seen.add(user)
+        if not result:
+            # The guard's own user always exists (we're connected as it), so
+            # this can only mean discovery returned garbage. Never emit
+            # TO ALL with no exceptions - it would lock the guard out too.
+            raise ClickHouseError(
+                "refusing to lock: no valid excluded users found "
+                f"(wanted {wanted}, existing {sorted(existing)})"
+            )
+        return result
+
+    def _quota_statements(self, lock: bool, excluded: list[str] | None = None) -> list[str]:
+        """Block INSERTs for every user except the exclusions - via a quota.
 
         A quota with MAX query_inserts = 1 rejects INSERT queries while leaving
         SELECT, ALTER ... DELETE, DROP PARTITION, TRUNCATE and lightweight
         DELETE untouched, so locked users can free up S3 space themselves.
-        Notes (verified against a live server):
+        Assigned TO ALL EXCEPT <exclusions>, so users created while the lock
+        is active are covered automatically.
+        Notes (verified against a live server, 24.8 and 26.3):
           - a max of 0 means "unlimited" in ClickHouse, so 1 is the tightest
-            usable limit; the check is post-increment, meaning ONE insert per
-            node/user/interval slips through before blocking kicks in (it lands
-            on hot storage - harmless for the S3-full scenario);
+            usable limit; the check is post-increment and the default quota
+            key is shared, meaning ONE insert per node/interval slips through
+            before blocking kicks in (it lands on hot storage - harmless for
+            the S3-full scenario);
           - unlike settings profiles, quotas apply to already-open native
             sessions on their very next query;
-          - CREATE ... IF NOT EXISTS never resets an existing quota's counters,
-            so the per-cycle re-assert keeps the lock airtight.
+          - CREATE ... IF NOT EXISTS never resets an existing quota's
+            counters, and neither does ALTER QUOTA ... TO, so the per-cycle
+            re-assert (which also converges exclusion-list changes) keeps the
+            lock airtight.
         """
-        cfg = self._cfg
-        quota = _quote_ident(cfg.quota_name)
+        quota = _quote_ident(self._cfg.quota_name)
         if lock:
-            users = ", ".join(_quote_ident(u) for u in cfg.locked_users)
+            exc = ", ".join(_quote_ident(u) for u in (excluded or []))
             return [
-                f"CREATE QUOTA IF NOT EXISTS {quota} "
-                f"FOR INTERVAL 1 year MAX query_inserts = 1 TO {users}"
+                f"CREATE QUOTA IF NOT EXISTS {quota}{ONC} "
+                f"FOR INTERVAL 1 year MAX query_inserts = 1 TO ALL EXCEPT {exc}",
+                f"ALTER QUOTA IF EXISTS {quota}{ONC} TO ALL EXCEPT {exc}",
             ]
         return [f"DROP QUOTA IF EXISTS {quota}"]
 
@@ -184,10 +218,17 @@ class ClickHouseClient:
             stmts.append(f"SYSTEM {verb} MOVES")
         return stmts
 
-    def lock_statements(self) -> list[str]:
+    def lock_statements(self, excluded: list[str] | None = None) -> list[str]:
+        """Statements that apply the lock.
+
+        `excluded` is the exclusion list for the insert-blocking quota; when
+        omitted it is discovered live (queries system.users).
+        """
         stmts = self._system_statements(lock=True)
         if self._cfg.actions.block_inserts:
-            stmts += self._quota_statements(lock=True)
+            if excluded is None:
+                excluded = self.effective_exclusions()
+            stmts += self._quota_statements(lock=True, excluded=excluded)
         return stmts
 
     # ---------------------------------------------------- merge exemptions
@@ -258,11 +299,16 @@ class ClickHouseClient:
             self._run_everywhere(stmt)
 
     def _kill_inserts(self) -> None:
-        users = ", ".join(_quote_str(u) for u in self._cfg.locked_users)
+        try:
+            excluded = self.effective_exclusions()
+        except ClickHouseError as exc:
+            log.warning("kill_insert_queries skipped (non-fatal): %s", exc)
+            return
+        users = ", ".join(_quote_str(u) for u in excluded)
         # KILL QUERY only accepts ON CLUSTER right after the verb, never at
         # the end (a trailing clause is a syntax error - verified live).
         stmt = (
-            f"KILL QUERY{ONC} WHERE user IN ({users}) "
+            f"KILL QUERY{ONC} WHERE user NOT IN ({users}) "
             "AND query_kind = 'Insert' ASYNC"
         )
         log.info("killing running inserts: %s", stmt)

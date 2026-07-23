@@ -87,7 +87,12 @@ class ClickHouseConfig:
     password: str = ""
     cluster_name: str = ""
     execution_strategy: str = "on_cluster"
-    locked_users: list = field(default_factory=lambda: ["default"])
+    # Users EXCLUDED from the lock. Everyone else - including users created
+    # while the lock is active - gets their INSERTs blocked (quota assigned
+    # TO ALL EXCEPT <these>). The guard's own username is always excluded
+    # automatically, and names that don't exist in system.users are filtered
+    # out (ClickHouse rejects unknown names in the TO clause).
+    excluded_users: list = field(default_factory=lambda: ["admin", "operator"])
     quota_name: str = "s3guard_block_inserts"
     # Extra db.table names to keep merging while locked (on top of the
     # system.*_log tables covered by actions.exempt_system_logs).
@@ -184,17 +189,10 @@ def validate(cfg: Config) -> None:
     if cfg.clickhouse.cluster_name:
         _validate_identifier(cfg.clickhouse.cluster_name, "clickhouse.cluster_name")
     _validate_identifier(cfg.clickhouse.quota_name, "clickhouse.quota_name")
-    if cfg.clickhouse.actions.block_inserts and not cfg.clickhouse.locked_users:
-        raise ConfigError("clickhouse.locked_users must not be empty when block_inserts is on")
-    for user in cfg.clickhouse.locked_users:
-        _validate_identifier(user, "clickhouse.locked_users entry")
+    for user in cfg.clickhouse.excluded_users:
+        _validate_identifier(user, "clickhouse.excluded_users entry")
     for table in cfg.clickhouse.merge_exempt_tables:
         _validate_identifier(table, "clickhouse.merge_exempt_tables entry")
-    if cfg.clickhouse.username in cfg.clickhouse.locked_users:
-        raise ConfigError(
-            f"the guard's own user {cfg.clickhouse.username!r} must not be in "
-            "clickhouse.locked_users (it would lock itself out)"
-        )
     if not 0 < cfg.guard.threshold_pct <= 100:
         raise ConfigError("guard.threshold_pct must be in (0, 100]")
     if not 0 < cfg.guard.unlock_threshold_pct <= cfg.guard.threshold_pct:
